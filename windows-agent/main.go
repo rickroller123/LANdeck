@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -474,6 +475,64 @@ func (c *AgentConfig) buildMux() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
 
+	mux.HandleFunc("/api/v1/screen", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
+			return
+		}
+		if !c.isAuthorized(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		quality := 55
+		if qRaw := r.URL.Query().Get("q"); qRaw != "" {
+			if qParsed, err := strconv.Atoi(qRaw); err == nil {
+				quality = qParsed
+			}
+		}
+		scale := 0.75
+		if sRaw := r.URL.Query().Get("scale"); sRaw != "" {
+			if sParsed, err := strconv.ParseFloat(sRaw, 64); err == nil {
+				scale = sParsed
+			}
+		}
+		jpegBytes, sw, sh, cx, cy, err := captureScreenJPEG(quality, scale)
+		if err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+			return
+		}
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Screen-Width", strconv.Itoa(sw))
+		w.Header().Set("X-Screen-Height", strconv.Itoa(sh))
+		w.Header().Set("X-Cursor-X", strconv.Itoa(cx))
+		w.Header().Set("X-Cursor-Y", strconv.Itoa(cy))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(jpegBytes)
+	})
+
+	mux.HandleFunc("/api/v1/mouse/abs", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
+			return
+		}
+		if !c.isAuthorized(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		var req struct {
+			X     int    `json:"x"`
+			Y     int    `json:"y"`
+			Click string `json:"click"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
+			return
+		}
+		moveAndClickAbsolute(req.X, req.Y, strings.ToLower(strings.TrimSpace(req.Click)))
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
+
 	mux.HandleFunc("/api/v1/power", func(w http.ResponseWriter, r *http.Request) {
 		if !c.isAuthorized(r) {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
@@ -503,6 +562,7 @@ func (c *AgentConfig) newTLSServer() (*http.Server, error) {
 			Certificates: []tls.Certificate{cert},
 		},
 		ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout:      10 * time.Second,
 	}, nil
 }
 

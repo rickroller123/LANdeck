@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -96,6 +98,8 @@ import com.example.data.ConnectionStateLabel
 import com.example.data.MacroActionEntity
 import com.example.data.PcHostEntity
 import com.example.ui.ActiveSessionState
+import com.example.ui.ScreenQuality
+import com.example.ui.ScreenStreamState
 import com.example.ui.components.ConnectionStatusPill
 import com.example.ui.components.SurfaceCard
 import com.example.ui.theme.SignalAmber
@@ -104,6 +108,7 @@ import com.example.ui.theme.SignalEmerald
 import kotlin.math.abs
 
 private enum class DeckMode(val label: String) {
+    SCREEN("Screen"),
     TRACKPAD("Trackpad"),
     MEDIA("Media"),
     KEYS("Keys"),
@@ -116,6 +121,7 @@ fun ControlDeckScreen(
     hosts: List<PcHostEntity>,
     macros: List<MacroActionEntity>,
     session: ActiveSessionState,
+    screenState: ScreenStreamState,
     hapticsEnabled: Boolean,
     keepScreenAwake: Boolean,
     onSelectHost: (PcHostEntity) -> Unit,
@@ -124,6 +130,7 @@ fun ControlDeckScreen(
     onOpenHostsTab: () -> Unit,
     onMouseMove: (Float, Float) -> Unit,
     onMouseClick: (String) -> Unit,
+    onMouseAbs: (Int, Int, String) -> Unit,
     onScroll: (Float) -> Unit,
     onSendText: (String) -> Unit,
     onSendKeyCombo: (List<String>) -> Unit,
@@ -132,12 +139,28 @@ fun ControlDeckScreen(
     onRunMacro: (MacroActionEntity) -> Unit,
     onAddMacro: (String, String) -> Unit,
     onDeleteMacro: (MacroActionEntity) -> Unit,
+    onStartScreenStream: () -> Unit,
+    onStopScreenStream: () -> Unit,
+    onToggleScreenPause: () -> Unit,
+    onScreenQualityChange: (ScreenQuality) -> Unit,
+    onReconnectScreen: () -> Unit,
 ) {
     val activeHost = hosts.firstOrNull { it.id == session.hostId } ?: hosts.firstOrNull()
-    var mode by remember { mutableStateOf(DeckMode.TRACKPAD) }
+    var mode by remember { mutableStateOf(DeckMode.SCREEN) }
     var hostMenuOpen by remember { mutableStateOf(false) }
     var pendingPowerAction by remember { mutableStateOf<Pair<String, String>?>(null) }
     var showAddMacro by remember { mutableStateOf(false) }
+
+    DisposableEffect(mode, activeHost?.id) {
+        if (mode == DeckMode.SCREEN && activeHost != null) {
+            onStartScreenStream()
+        } else {
+            onStopScreenStream()
+        }
+        onDispose {
+            onStopScreenStream()
+        }
+    }
 
     val view = LocalView.current
     DisposableEffect(keepScreenAwake) {
@@ -290,11 +313,14 @@ fun ControlDeckScreen(
 
             // Mode switcher tabs
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 DeckMode.entries.forEach { item ->
                     val icon = when (item) {
+                        DeckMode.SCREEN -> Icons.Rounded.DesktopWindows
                         DeckMode.TRACKPAD -> Icons.Rounded.Mouse
                         DeckMode.MEDIA -> Icons.Rounded.MusicNote
                         DeckMode.KEYS -> Icons.Rounded.Keyboard
@@ -314,9 +340,7 @@ fun ControlDeckScreen(
                                 modifier = Modifier.size(16.dp),
                             )
                         },
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("deck_mode_${item.name.lowercase()}"),
+                        modifier = Modifier.testTag("deck_mode_${item.name.lowercase()}"),
                     )
                 }
             }
@@ -324,6 +348,40 @@ fun ControlDeckScreen(
             // Mode content area
             Box(modifier = Modifier.weight(1f)) {
                 when (mode) {
+                    DeckMode.SCREEN -> RemoteDesktopPanel(
+                        hostName = activeHost.name,
+                        canWake = activeHost.macAddress.isNotBlank(),
+                        state = screenState,
+                        onTapDesktop = { x, y, click ->
+                            tick()
+                            onMouseAbs(x, y, click)
+                        },
+                        onSendText = { txt ->
+                            tick()
+                            onSendText(txt)
+                        },
+                        onSendKeyCombo = { keys ->
+                            tick()
+                            onSendKeyCombo(keys)
+                        },
+                        onTogglePause = {
+                            tick()
+                            onToggleScreenPause()
+                        },
+                        onQualityChange = { quality ->
+                            tick()
+                            onScreenQualityChange(quality)
+                        },
+                        onReconnect = {
+                            tick()
+                            onReconnectScreen()
+                        },
+                        onWake = {
+                            tick()
+                            onWakeHost(activeHost)
+                        },
+                    )
+
                     DeckMode.TRACKPAD -> TrackpadPanel(
                         onMove = onMouseMove,
                         onClick = { btn ->

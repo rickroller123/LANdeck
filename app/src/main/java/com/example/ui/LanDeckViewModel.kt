@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.app.Application
+import android.graphics.Bitmap
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -21,19 +22,23 @@ import com.example.network.LocalNetStatus
 import com.example.network.LocalNetworkInfo
 import com.example.network.PcLiveStatus
 import com.example.network.RemotePcClient
+import com.example.network.ScreenHttpException
 import com.example.network.TlsFingerprintMismatchException
 import com.example.network.WakeOnLanSender
 import com.example.security.InputValidators
 import com.example.security.PairingQrParser
 import com.example.security.SecretVault
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -91,6 +96,29 @@ data class NetGuideMessage(
     val queries: List<String>,
 )
 
+enum class ScreenQuality(val label: String, val jpegQuality: Int, val scale: Float) {
+    FAST("Fast", 42, 0.55f),
+    BALANCED("Balanced", 58, 0.75f),
+    CRISP("Crisp", 78, 1.0f),
+}
+
+data class ScreenStreamState(
+    val bitmap: Bitmap? = null,
+    val screenWidth: Int = 0,
+    val screenHeight: Int = 0,
+    val cursorX: Int = -1,
+    val cursorY: Int = -1,
+    val fps: Float = 0f,
+    val lastFrameKb: Int = 0,
+    val lastLatencyMs: Int = 0,
+    val isStreaming: Boolean = false,
+    val isPaused: Boolean = false,
+    val quality: ScreenQuality = ScreenQuality.BALANCED,
+    val errorMessage: String? = null,
+    val isAgentOutdated: Boolean = false,
+    val isTlsMismatch: Boolean = false,
+)
+
 class LanDeckViewModel(application: Application) : AndroidViewModel(application) {
     private val tag = "LanDeckVM"
     private val db = LanDeckDatabase.getInstance(application)
@@ -135,9 +163,13 @@ class LanDeckViewModel(application: Application) : AndroidViewModel(application)
     private val _snackbarMessage = MutableStateFlow<String?>(null)
     val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
 
+    private val _screenState = MutableStateFlow(ScreenStreamState())
+    val screenState: StateFlow<ScreenStreamState> = _screenState.asStateFlow()
+
     val isKeystoreAvailable: Boolean by lazy { SecretVault.isHardwareVaultAvailable() }
 
     private var messageCounter = 0L
+    private var screenStreamJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -200,6 +232,7 @@ class LanDeckViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         super.onCleared()
+        stopScreenStream()
         discovery.stopScan()
     }
 
@@ -704,6 +737,16 @@ class LanDeckViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
+    fun sendMouseAbs(x: Int, y: Int, click: String = "left") {
+        dispatchToActiveHost(
+            "/api/v1/mouse/abs",
+            JSONObject()
+                .put("x", x)
+                .put("y", y)
+                .put("click", click),
+        )
+    }
+
     fun sendScroll(dy: Float) {
         val prefs = preferences.value
         val dir = if (prefs.naturalScrolling) -1f else 1f
@@ -711,6 +754,180 @@ class LanDeckViewModel(application: Application) : AndroidViewModel(application)
         if (amount != 0) {
             dispatchToActiveHost("/api/v1/mouse/scroll", JSONObject().put("dy", amount))
         }
+    }
+
+    // --- Live Remote Desktop Streaming ---
+    fun startScreenStream() {
+        val activeId = _session.value.hostId
+        val host = hosts.value.firstOrNull { it.id == activeId } ?: hosts.value.firstOrNull()
+        if (host == null) {
+            _screenState.update { it.copy(isStreaming = false, errorMessage = "Pair a PC first on the Hosts tab.") }
+            return
+        }
+        if (host.pinnedCertSha256.isBlank()) {
+            _screenState.update {
+                it.copy(
+                    isStreaming = false,
+                    errorMessage = "Pin a TLS certificate and pairing PIN before viewing the screen.",
+                )
+            }
+            return
+        }
+        if (screenStreamJob?.isActive == true) return
+
+        _screenState.update {
+            it.copy(
+                isStreaming = true,
+                isPaused = false,
+                errorMessage = null,
+                isAgentOutdated = false,
+                isTlsMismatch = false,
+            )
+        }
+
+        screenStreamJob = viewModelScope.launch {
+            val token = runCatching {
+                SecretVault.decrypt(host.encryptedTokenBase64, host.tokenIvBase64)
+            }.getOrDefault("")
+            if (token.isBlank()) {
+                _screenState.update {
+                    it.copy(
+                        isStreaming = false,
+                        errorMessage = "No auth token stored. Re-pair ${host.name} with its PIN.",
+                    )
+                }
+                return@launch
+            }
+
+            var lastFrameTimeMs = 0L
+            while (isActive) {
+                if (_screenState.value.isPaused) {
+                    delay(120L)
+                    continue
+                }
+                val currentHost = hosts.value.firstOrNull { it.id == _session.value.hostId } ?: host
+                val quality = _screenState.value.quality
+                val result = RemotePcClient.fetchScreenFrame(
+                    host = currentHost.hostAddress,
+                    port = currentHost.port,
+                    pinnedFingerprintHex = currentHost.pinnedCertSha256,
+                    authToken = token,
+                    quality = quality.jpegQuality,
+                    scale = quality.scale,
+                )
+
+                var continueLoop = true
+                result.fold(
+                    onSuccess = { frame ->
+                        val now = System.currentTimeMillis()
+                        val instantFps = if (lastFrameTimeMs > 0L) {
+                            1000f / (now - lastFrameTimeMs).coerceAtLeast(1L)
+                        } else {
+                            0f
+                        }
+                        lastFrameTimeMs = now
+                        val prevFps = _screenState.value.fps
+                        val smoothedFps = if (prevFps <= 0f) instantFps else prevFps * 0.7f + instantFps * 0.3f
+
+                        _screenState.update {
+                            it.copy(
+                                bitmap = frame.bitmap,
+                                screenWidth = frame.screenWidth,
+                                screenHeight = frame.screenHeight,
+                                cursorX = frame.cursorX,
+                                cursorY = frame.cursorY,
+                                fps = smoothedFps,
+                                lastFrameKb = (frame.bytesSize / 1024).coerceAtLeast(1),
+                                lastLatencyMs = frame.latencyMs,
+                                isStreaming = true,
+                                errorMessage = null,
+                                isAgentOutdated = false,
+                                isTlsMismatch = false,
+                            )
+                        }
+                        _session.update {
+                            it.copy(
+                                hostId = currentHost.id,
+                                connectionState = ConnectionStateLabel.ONLINE_VERIFIED,
+                                lastLatencyMs = frame.latencyMs,
+                                lastFeedback = "Live screen · ${frame.screenWidth}×${frame.screenHeight} · ${frame.latencyMs}ms",
+                                lastFeedbackIsError = false,
+                                tlsMismatchDetail = null,
+                            )
+                        }
+                        delay(16L)
+                    },
+                    onFailure = { err ->
+                        if (err is CancellationException) throw err
+                        val isTls = err is TlsFingerprintMismatchException ||
+                            err.cause is TlsFingerprintMismatchException
+                        val httpCode = (err as? ScreenHttpException)?.statusCode
+                        val isOutdated = httpCode == 404
+                        val isUnauthorized = httpCode == 401
+                        val message = when {
+                            isTls -> (err.cause as? TlsFingerprintMismatchException)?.message
+                                ?: err.message
+                                ?: "TLS certificate fingerprint mismatch."
+                            isOutdated -> "Your PC agent doesn't support live screen streaming yet. Rebuild & re-run LanDeckAgent.exe from the updated windows-agent folder."
+                            isUnauthorized -> "Auth token rejected by ${currentHost.name}. Re-pair this PC."
+                            else -> err.localizedMessage ?: "Screen stream unreachable."
+                        }
+                        if (isTls) {
+                            logEvent(currentHost.name, "TLS_REJECT", message, isWarning = true)
+                        }
+                        _screenState.update {
+                            it.copy(
+                                fps = 0f,
+                                isStreaming = !(isTls || isOutdated || isUnauthorized),
+                                errorMessage = message,
+                                isAgentOutdated = isOutdated,
+                                isTlsMismatch = isTls,
+                            )
+                        }
+                        _session.update {
+                            it.copy(
+                                hostId = currentHost.id,
+                                connectionState = if (isTls) {
+                                    ConnectionStateLabel.TLS_MISMATCH
+                                } else {
+                                    ConnectionStateLabel.OFFLINE
+                                },
+                                lastFeedback = message,
+                                lastFeedbackIsError = true,
+                                tlsMismatchDetail = if (isTls) message else null,
+                            )
+                        }
+                        if (isTls || isOutdated || isUnauthorized) {
+                            continueLoop = false
+                        } else {
+                            delay(800L)
+                        }
+                    },
+                )
+                if (!continueLoop) break
+            }
+        }
+    }
+
+    fun stopScreenStream() {
+        screenStreamJob?.cancel()
+        screenStreamJob = null
+        _screenState.update { it.copy(isStreaming = false, fps = 0f) }
+    }
+
+    fun toggleScreenPause() {
+        val paused = !_screenState.value.isPaused
+        _screenState.update { it.copy(isPaused = paused, fps = if (paused) 0f else it.fps) }
+    }
+
+    fun setScreenQuality(quality: ScreenQuality) {
+        _screenState.update { it.copy(quality = quality) }
+    }
+
+    fun reconnectScreenStream() {
+        stopScreenStream()
+        _screenState.update { it.copy(errorMessage = null, isAgentOutdated = false, isTlsMismatch = false) }
+        startScreenStream()
     }
 
     fun sendText(text: String) {

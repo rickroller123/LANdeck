@@ -97,6 +97,7 @@ private fun LanDeckApp(vm: LanDeckViewModel) {
     val scanMessage by vm.scanMessage.collectAsStateWithLifecycle()
     val localNet by vm.localNet.collectAsStateWithLifecycle()
     val session by vm.session.collectAsStateWithLifecycle()
+    val screenState by vm.screenState.collectAsStateWithLifecycle()
     val pairing by vm.pairing.collectAsStateWithLifecycle()
     val netGuideState by vm.netGuideState.collectAsStateWithLifecycle()
     val guideHistory by vm.guideHistory.collectAsStateWithLifecycle()
@@ -218,6 +219,7 @@ private fun LanDeckApp(vm: LanDeckViewModel) {
                         hosts = hosts,
                         macros = macros,
                         session = session,
+                        screenState = screenState,
                         hapticsEnabled = prefs.hapticsEnabled,
                         keepScreenAwake = prefs.keepScreenAwake,
                         onSelectHost = vm::selectHost,
@@ -226,6 +228,7 @@ private fun LanDeckApp(vm: LanDeckViewModel) {
                         onOpenHostsTab = { currentDestination = AppDestination.HOSTS },
                         onMouseMove = vm::sendMouseMove,
                         onMouseClick = vm::sendMouseClick,
+                        onMouseAbs = vm::sendMouseAbs,
                         onScroll = vm::sendScroll,
                         onSendText = vm::sendText,
                         onSendKeyCombo = vm::sendKeyCombo,
@@ -234,6 +237,11 @@ private fun LanDeckApp(vm: LanDeckViewModel) {
                         onRunMacro = vm::runMacro,
                         onAddMacro = { label, combo -> vm.addMacro(label, combo) },
                         onDeleteMacro = vm::deleteMacro,
+                        onStartScreenStream = vm::startScreenStream,
+                        onStopScreenStream = vm::stopScreenStream,
+                        onToggleScreenPause = vm::toggleScreenPause,
+                        onScreenQualityChange = vm::setScreenQuality,
+                        onReconnectScreen = vm::reconnectScreenStream,
                     )
 
                     AppDestination.GUIDE -> GuideScreen(
