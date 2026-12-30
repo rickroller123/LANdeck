@@ -57,20 +57,20 @@
                 Arguments="--remove-autostart"
                 WorkingDirectory="INSTALLFOLDER" />
       <RemoveFolder Id="CleanUpShortCut" Directory="ApplicationProgramsFolder" On="uninstall" />
-      <RegistryValue Root="HKCU" Key="Software\LanDeck" Name="shortcuts" Type="integer" Value="1" KeyPath="yes" />
+      <RegistryValue Root="HKLM" Key="Software\LanDeck" Name="shortcuts" Type="integer" Value="1" KeyPath="yes" />
     </Component>
 
     <!-- Private LAN Firewall rule (never opens Public Wi-Fi) -->
     <CustomAction Id="AddFirewallRule"
                   Directory="INSTALLFOLDER"
-                  ExeCommand="netsh.exe advfirewall firewall add rule name=&quot;LanDeck TLS Agent (Private LAN)&quot; dir=in action=allow protocol=TCP localport=[AGENT_PORT] profile=private"
+                  ExeCommand="[System64Folder]netsh.exe advfirewall firewall add rule name=&quot;LanDeck TLS Agent (Private LAN)&quot; dir=in action=allow protocol=TCP localport=[AGENT_PORT] profile=private"
                   Execute="deferred"
                   Impersonate="no"
                   Return="ignore" />
 
     <CustomAction Id="RemoveFirewallRule"
                   Directory="INSTALLFOLDER"
-                  ExeCommand="netsh.exe advfirewall firewall delete rule name=&quot;LanDeck TLS Agent (Private LAN)&quot;"
+                  ExeCommand="[System64Folder]netsh.exe advfirewall firewall delete rule name=&quot;LanDeck TLS Agent (Private LAN)&quot;"
                   Execute="deferred"
                   Impersonate="no"
                   Return="ignore" />
