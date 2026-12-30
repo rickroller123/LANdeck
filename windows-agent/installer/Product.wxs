@@ -1,0 +1,108 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="LanDeck TLS Agent"
+           Manufacturer="LanDeck"
+           Version="1.0.0"
+           UpgradeCode="7B2D9E31-5A8C-4F12-9A61-3E7B5C1D2408"
+           Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of LanDeck TLS Agent is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- Default: always active after reboot using interactive logon task for full mouse/keyboard input.
+         Pass AUTOSTART_MODE=service for headless pre-login Windows Service mode.
+         Pass ALWAYS_ON_REBOOT=0 to disable automatic startup after reboot. -->
+    <Property Id="ALWAYS_ON_REBOOT" Value="1" />
+    <Property Id="AUTOSTART_MODE" Value="logon" />
+    <Property Id="AGENT_PORT" Value="8443" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="LanDeck" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="LanDeck" />
+    </StandardDirectory>
+
+    <Feature Id="ProductFeature" Title="LanDeck TLS Agent" Level="1">
+      <ComponentRef Id="AgentBinaryComponent" />
+      <ComponentRef Id="StartMenuShortcutsComponent" />
+    </Feature>
+
+    <Component Id="AgentBinaryComponent" Directory="INSTALLFOLDER" Guid="8E9A12F0-4C3B-4A6D-9B21-7D5E8F1A0031">
+      <File Id="LanDeckAgentExe" Source="..\dist\LanDeckAgent.exe" KeyPath="yes" />
+    </Component>
+
+    <Component Id="StartMenuShortcutsComponent" Directory="ApplicationProgramsFolder" Guid="A14C65E9-3D2F-4F81-B014-6C9E4F2A1120">
+      <Shortcut Id="ShowQrShortcut"
+                Name="LanDeck — Show Pairing QR"
+                Description="Launch LanDeck and open the local pairing QR code"
+                Target="[INSTALLFOLDER]LanDeckAgent.exe"
+                Arguments="--show-qr --port [AGENT_PORT]"
+                WorkingDirectory="INSTALLFOLDER" />
+      <Shortcut Id="EnableLogonShortcut"
+                Name="Enable Always-On After Reboot (Desktop Input)"
+                Description="Start automatically on reboot/login with mouse, keyboard & media control"
+                Target="[INSTALLFOLDER]LanDeckAgent.exe"
+                Arguments="--install-logon-task --port [AGENT_PORT]"
+                WorkingDirectory="INSTALLFOLDER" />
+      <Shortcut Id="EnableServiceShortcut"
+                Name="Enable Always-On Boot Service (Before Login)"
+                Description="Run as a Windows Service even before signing in"
+                Target="[INSTALLFOLDER]LanDeckAgent.exe"
+                Arguments="--install-service --port [AGENT_PORT]"
+                WorkingDirectory="INSTALLFOLDER" />
+      <Shortcut Id="DisableAutoShortcut"
+                Name="Disable Always-On After Reboot"
+                Description="Stop LanDeck from launching automatically on reboot"
+                Target="[INSTALLFOLDER]LanDeckAgent.exe"
+                Arguments="--remove-autostart"
+                WorkingDirectory="INSTALLFOLDER" />
+      <RemoveFolder Id="CleanUpShortCut" Directory="ApplicationProgramsFolder" On="uninstall" />
+      <RegistryValue Root="HKCU" Key="Software\LanDeck" Name="shortcuts" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <!-- Private LAN Firewall rule (never opens Public Wi-Fi) -->
+    <CustomAction Id="AddFirewallRule"
+                  Directory="INSTALLFOLDER"
+                  ExeCommand="netsh.exe advfirewall firewall add rule name=&quot;LanDeck TLS Agent (Private LAN)&quot; dir=in action=allow protocol=TCP localport=[AGENT_PORT] profile=private"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <CustomAction Id="RemoveFirewallRule"
+                  Directory="INSTALLFOLDER"
+                  ExeCommand="netsh.exe advfirewall firewall delete rule name=&quot;LanDeck TLS Agent (Private LAN)&quot;"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <!-- Optional Always-On Reboot Persistence -->
+    <CustomAction Id="InstallLogonAutostart"
+                  FileRef="LanDeckAgentExe"
+                  ExeCommand="--install-logon-task --port [AGENT_PORT]"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <CustomAction Id="InstallBootServiceAutostart"
+                  FileRef="LanDeckAgentExe"
+                  ExeCommand="--install-service --port [AGENT_PORT]"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <CustomAction Id="RemoveAutostartOnUninstall"
+                  FileRef="LanDeckAgentExe"
+                  ExeCommand="--remove-autostart"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="AddFirewallRule" After="InstallFiles" Condition="NOT Installed" />
+      <Custom Action="InstallLogonAutostart" After="AddFirewallRule" Condition="NOT Installed AND ALWAYS_ON_REBOOT=&quot;1&quot; AND AUTOSTART_MODE=&quot;logon&quot;" />
+      <Custom Action="InstallBootServiceAutostart" After="AddFirewallRule" Condition="NOT Installed AND ALWAYS_ON_REBOOT=&quot;1&quot; AND AUTOSTART_MODE=&quot;service&quot;" />
+      <Custom Action="RemoveAutostartOnUninstall" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot;" />
+      <Custom Action="RemoveFirewallRule" After="RemoveAutostartOnUninstall" Condition="REMOVE=&quot;ALL&quot;" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

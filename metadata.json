@@ -1,0 +1,6 @@
+{
+  "name": "LanDeck",
+  "description": "Securely discover, pair with, and remotely control PCs on your local network with encrypted TLS transport, trackpad & keyboard input, media controls, Wake-on-LAN, and search-grounded setup assistance.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
