@@ -5,6 +5,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
@@ -24,27 +26,28 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.CenterFocusStrong
 import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.Keyboard
+import androidx.compose.material.icons.rounded.Mouse
+import androidx.compose.material.icons.rounded.PanTool
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -52,6 +55,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -66,18 +70,22 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.example.ui.RemoteInputMode
 import com.example.ui.ScreenQuality
 import com.example.ui.ScreenStreamState
 import com.example.ui.theme.SignalAmber
 import com.example.ui.theme.SignalCoral
 import com.example.ui.theme.SignalEmerald
 import kotlinx.coroutines.delay
+import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -87,22 +95,32 @@ fun RemoteDesktopPanel(
     canWake: Boolean,
     state: ScreenStreamState,
     onTapDesktop: (x: Int, y: Int, click: String) -> Unit,
+    onMouseMoveRelative: (Float, Float) -> Unit,
+    onMouseClick: (String) -> Unit,
+    onToggleDragLock: () -> Unit,
     onSendText: (String) -> Unit,
     onSendKeyCombo: (List<String>) -> Unit,
+    onPowerAction: (String) -> Unit,
     onTogglePause: () -> Unit,
     onQualityChange: (ScreenQuality) -> Unit,
+    onInputModeChange: (RemoteInputMode) -> Unit,
+    onSelectMonitor: (Int) -> Unit,
+    onToggleStatsHud: () -> Unit,
+    onPullClipboard: ((String) -> Unit) -> Unit,
+    onPushClipboard: (String) -> Unit,
     onReconnect: () -> Unit,
     onWake: () -> Unit,
 ) {
     var isFullscreen by remember { mutableStateOf(false) }
-    var showQuickKeyboard by remember { mutableStateOf(false) }
-    var quickText by remember { mutableStateOf("") }
+    var showKeyboard by remember { mutableStateOf(false) }
+    var showSessionSheet by remember { mutableStateOf(false) }
+    val clipboardManager = LocalClipboardManager.current
 
     Column(
         modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        // Live viewer canvas (inline)
+        // Live remote desktop viewer canvas
         Surface(
             shape = RoundedCornerShape(20.dp),
             color = MaterialTheme.colorScheme.surface,
@@ -118,33 +136,64 @@ fun RemoteDesktopPanel(
                 state = state,
                 isFullscreen = false,
                 onToggleFullscreen = { isFullscreen = true },
+                onOpenSettings = { showSessionSheet = true },
+                onToggleKeyboard = { showKeyboard = !showKeyboard },
                 onTogglePause = onTogglePause,
+                onToggleStatsHud = onToggleStatsHud,
                 onReconnect = onReconnect,
                 onWake = onWake,
                 onTapDesktop = onTapDesktop,
+                onMouseMoveRelative = onMouseMoveRelative,
+                onMouseClick = onMouseClick,
             )
         }
 
-        // Quality selector & quick remote keyboard toggle
+        // Pro quick action strip (Touch/Cursor, Drag Lock, Monitors, Keyboard, Controls)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            ScreenQuality.entries.forEach { preset ->
-                FilterChip(
-                    selected = state.quality == preset,
-                    onClick = { onQualityChange(preset) },
-                    label = { Text(preset.label, maxLines = 1) },
-                    modifier = Modifier.testTag("screen_quality_${preset.name.lowercase()}"),
-                )
-            }
-            Spacer(modifier = Modifier.width(4.dp))
             FilterChip(
-                selected = showQuickKeyboard,
-                onClick = { showQuickKeyboard = !showQuickKeyboard },
+                selected = state.inputMode == RemoteInputMode.CURSOR,
+                onClick = {
+                    val next = if (state.inputMode == RemoteInputMode.TOUCH) {
+                        RemoteInputMode.CURSOR
+                    } else {
+                        RemoteInputMode.TOUCH
+                    }
+                    onInputModeChange(next)
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = if (state.inputMode == RemoteInputMode.CURSOR) Icons.Rounded.Mouse else Icons.Rounded.TouchApp,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                },
+                label = { Text(state.inputMode.label, maxLines = 1) },
+                modifier = Modifier.testTag("screen_mode_toggle"),
+            )
+
+            FilterChip(
+                selected = state.isDragLocked,
+                onClick = onToggleDragLock,
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.PanTool,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                },
+                label = { Text(if (state.isDragLocked) "Dragging" else "Drag", maxLines = 1) },
+                modifier = Modifier.testTag("screen_drag_lock"),
+            )
+
+            FilterChip(
+                selected = showKeyboard,
+                onClick = { showKeyboard = !showKeyboard },
                 leadingIcon = {
                     Icon(
                         imageVector = Icons.Rounded.Keyboard,
@@ -152,61 +201,43 @@ fun RemoteDesktopPanel(
                         modifier = Modifier.size(16.dp),
                     )
                 },
-                label = { Text("Type", maxLines = 1) },
+                label = { Text("Keys", maxLines = 1) },
                 modifier = Modifier.testTag("screen_toggle_keyboard"),
             )
-            OutlinedButton(
-                onClick = { onSendKeyCombo(listOf("esc")) },
-                modifier = Modifier.height(48.dp).testTag("screen_key_esc"),
-            ) {
-                Text("Esc")
-            }
-            OutlinedButton(
-                onClick = { onSendKeyCombo(listOf("win")) },
-                modifier = Modifier.height(48.dp).testTag("screen_key_win"),
-            ) {
-                Text("Win")
-            }
-            OutlinedButton(
-                onClick = { onSendKeyCombo(listOf("enter")) },
-                modifier = Modifier.height(48.dp).testTag("screen_key_enter"),
-            ) {
-                Text("Enter")
-            }
-        }
 
-        AnimatedVisibility(visible = showQuickKeyboard) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                OutlinedTextField(
-                    value = quickText,
-                    onValueChange = { quickText = it },
-                    placeholder = { Text("Type directly to $hostName…") },
-                    singleLine = true,
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("screen_quick_text_input"),
-                )
-                FilledIconButton(
-                    onClick = {
-                        if (quickText.isNotEmpty()) {
-                            onSendText(quickText)
-                            quickText = ""
-                        }
-                    },
-                    modifier = Modifier
-                        .size(48.dp)
-                        .testTag("screen_quick_text_send"),
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.Send,
-                        contentDescription = "Send text to PC",
+            if (state.monitors.size > 1) {
+                state.monitors.forEach { mon ->
+                    FilterChip(
+                        selected = state.selectedMonitorIndex == mon.index,
+                        onClick = { onSelectMonitor(mon.index) },
+                        label = { Text("M${mon.index + 1}", maxLines = 1) },
+                        modifier = Modifier.testTag("screen_monitor_${mon.index}"),
                     )
                 }
             }
+
+            FilterChip(
+                selected = showSessionSheet,
+                onClick = { showSessionSheet = true },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.Tune,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                },
+                label = { Text(state.quality.label, maxLines = 1) },
+                modifier = Modifier.testTag("screen_session_settings"),
+            )
+        }
+
+        AnimatedVisibility(visible = showKeyboard) {
+            RemoteKeyboardDock(
+                hostName = hostName,
+                onSendText = onSendText,
+                onSendKeyCombo = onSendKeyCombo,
+                onClose = { showKeyboard = false },
+            )
         }
     }
 
@@ -229,13 +260,55 @@ fun RemoteDesktopPanel(
                     state = state,
                     isFullscreen = true,
                     onToggleFullscreen = { isFullscreen = false },
+                    onOpenSettings = { showSessionSheet = true },
+                    onToggleKeyboard = { showKeyboard = !showKeyboard },
                     onTogglePause = onTogglePause,
+                    onToggleStatsHud = onToggleStatsHud,
                     onReconnect = onReconnect,
                     onWake = onWake,
                     onTapDesktop = onTapDesktop,
+                    onMouseMoveRelative = onMouseMoveRelative,
+                    onMouseClick = onMouseClick,
                 )
+
+                AnimatedVisibility(
+                    visible = showKeyboard,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(10.dp),
+                ) {
+                    RemoteKeyboardDock(
+                        hostName = hostName,
+                        onSendText = onSendText,
+                        onSendKeyCombo = onSendKeyCombo,
+                        onClose = { showKeyboard = false },
+                    )
+                }
             }
         }
+    }
+
+    if (showSessionSheet) {
+        RemoteSettingsSheet(
+            hostName = hostName,
+            state = state,
+            onDismiss = { showSessionSheet = false },
+            onQualityChange = onQualityChange,
+            onInputModeChange = onInputModeChange,
+            onSelectMonitor = onSelectMonitor,
+            onToggleStatsHud = onToggleStatsHud,
+            onPullClipboard = {
+                onPullClipboard { text ->
+                    clipboardManager.setText(AnnotatedString(text))
+                }
+            },
+            onPushClipboard = {
+                val clip = clipboardManager.getText()?.text.orEmpty()
+                onPushClipboard(clip)
+            },
+            onPowerAction = onPowerAction,
+            onSendKeyCombo = onSendKeyCombo,
+        )
     }
 }
 
@@ -246,18 +319,26 @@ private fun RemoteDesktopCanvas(
     state: ScreenStreamState,
     isFullscreen: Boolean,
     onToggleFullscreen: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onToggleKeyboard: () -> Unit,
     onTogglePause: () -> Unit,
+    onToggleStatsHud: () -> Unit,
     onReconnect: () -> Unit,
     onWake: () -> Unit,
     onTapDesktop: (x: Int, y: Int, click: String) -> Unit,
+    onMouseMoveRelative: (Float, Float) -> Unit,
+    onMouseClick: (String) -> Unit,
 ) {
     var zoom by remember { mutableFloatStateOf(1f) }
     var pan by remember { mutableStateOf(Offset.Zero) }
     var tapMarker by remember { mutableStateOf<Offset?>(null) }
+    var lastMoveMs by remember { mutableLongStateOf(0L) }
+    var accumDx by remember { mutableFloatStateOf(0f) }
+    var accumDy by remember { mutableFloatStateOf(0f) }
 
     LaunchedEffect(tapMarker) {
         if (tapMarker != null) {
-            delay(450L)
+            delay(420L)
             tapMarker = null
         }
     }
@@ -266,12 +347,14 @@ private fun RemoteDesktopCanvas(
     val latestZoom by rememberUpdatedState(zoom)
     val latestPan by rememberUpdatedState(pan)
     val latestOnTap by rememberUpdatedState(onTapDesktop)
+    val latestOnMove by rememberUpdatedState(onMouseMoveRelative)
+    val latestOnClick by rememberUpdatedState(onMouseClick)
     val accentColor = MaterialTheme.colorScheme.primary
 
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
+            .background(if (isFullscreen) Color.Black else MaterialTheme.colorScheme.background)
             .clip(RoundedCornerShape(if (isFullscreen) 0.dp else 20.dp)),
     ) {
         val cw = constraints.maxWidth.toFloat()
@@ -289,7 +372,7 @@ private fun RemoteDesktopCanvas(
             val cx = cw / 2f
             val cy = ch / 2f
 
-            fun mapToDesktop(localOffset: Offset): Pair<Int, Int>? {
+            fun mapToVirtualDesktop(localOffset: Offset): Pair<Int, Int>? {
                 val s = latestState
                 if (s.screenWidth <= 0 || s.screenHeight <= 0) return null
                 val z = latestZoom
@@ -299,48 +382,89 @@ private fun RemoteDesktopCanvas(
                 val nx = (ux - ox) / rw
                 val ny = (uy - oy) / rh
                 if (nx < 0f || nx > 1f || ny < 0f || ny > 1f) return null
-                val dx = (nx * s.screenWidth).roundToInt().coerceIn(0, s.screenWidth - 1)
-                val dy = (ny * s.screenHeight).roundToInt().coerceIn(0, s.screenHeight - 1)
-                return dx to dy
+                val localX = (nx * s.screenWidth).roundToInt().coerceIn(0, s.screenWidth - 1)
+                val localY = (ny * s.screenHeight).roundToInt().coerceIn(0, s.screenHeight - 1)
+                return (s.monitorX + localX) to (s.monitorY + localY)
             }
 
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInput(cw, ch, rw, rh) {
-                        detectTransformGestures { _, panChange, zoomChange, _ ->
-                            val newZoom = (latestZoom * zoomChange).coerceIn(1f, 4f)
-                            zoom = newZoom
-                            if (newZoom <= 1.02f) {
-                                pan = Offset.Zero
-                            } else {
-                                val maxX = (cw * (newZoom - 1f)) / 2f
-                                val maxY = (ch * (newZoom - 1f)) / 2f
-                                pan = Offset(
-                                    x = (latestPan.x + panChange.x).coerceIn(-maxX, maxX),
-                                    y = (latestPan.y + panChange.y).coerceIn(-maxY, maxY),
-                                )
+                    .pointerInput(cw, ch, rw, rh, state.inputMode) {
+                        if (state.inputMode == RemoteInputMode.TOUCH) {
+                            detectTransformGestures { _, panChange, zoomChange, _ ->
+                                val newZoom = (latestZoom * zoomChange).coerceIn(1f, 4f)
+                                zoom = newZoom
+                                if (newZoom <= 1.02f) {
+                                    pan = Offset.Zero
+                                } else {
+                                    val maxX = (cw * (newZoom - 1f)) / 2f
+                                    val maxY = (ch * (newZoom - 1f)) / 2f
+                                    pan = Offset(
+                                        x = (latestPan.x + panChange.x).coerceIn(-maxX, maxX),
+                                        y = (latestPan.y + panChange.y).coerceIn(-maxY, maxY),
+                                    )
+                                }
                             }
+                        } else {
+                            // Parsec Trackpad Cursor mode: drag moves remote cursor relatively
+                            detectDragGestures(
+                                onDragStart = {
+                                    accumDx = 0f
+                                    accumDy = 0f
+                                },
+                                onDragEnd = {
+                                    if (abs(accumDx) >= 1f || abs(accumDy) >= 1f) {
+                                        latestOnMove(accumDx, accumDy)
+                                    }
+                                    accumDx = 0f
+                                    accumDy = 0f
+                                },
+                                onDrag = { change, drag ->
+                                    change.consume()
+                                    accumDx += drag.x
+                                    accumDy += drag.y
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastMoveMs >= 40L && (abs(accumDx) >= 2f || abs(accumDy) >= 2f)) {
+                                        latestOnMove(accumDx, accumDy)
+                                        accumDx = 0f
+                                        accumDy = 0f
+                                        lastMoveMs = now
+                                    }
+                                },
+                            )
                         }
                     }
-                    .pointerInput(cw, ch, rw, rh) {
+                    .pointerInput(cw, ch, rw, rh, state.inputMode) {
                         detectTapGestures(
                             onTap = { pos ->
-                                mapToDesktop(pos)?.let { (dx, dy) ->
-                                    tapMarker = pos
-                                    latestOnTap(dx, dy, "left")
+                                if (state.inputMode == RemoteInputMode.CURSOR) {
+                                    latestOnClick("left")
+                                } else {
+                                    mapToVirtualDesktop(pos)?.let { (vx, vy) ->
+                                        tapMarker = pos
+                                        latestOnTap(vx, vy, "left")
+                                    }
                                 }
                             },
                             onDoubleTap = { pos ->
-                                mapToDesktop(pos)?.let { (dx, dy) ->
-                                    tapMarker = pos
-                                    latestOnTap(dx, dy, "double")
+                                if (state.inputMode == RemoteInputMode.CURSOR) {
+                                    latestOnClick("double")
+                                } else {
+                                    mapToVirtualDesktop(pos)?.let { (vx, vy) ->
+                                        tapMarker = pos
+                                        latestOnTap(vx, vy, "double")
+                                    }
                                 }
                             },
                             onLongPress = { pos ->
-                                mapToDesktop(pos)?.let { (dx, dy) ->
-                                    tapMarker = pos
-                                    latestOnTap(dx, dy, "right")
+                                if (state.inputMode == RemoteInputMode.CURSOR) {
+                                    latestOnClick("right")
+                                } else {
+                                    mapToVirtualDesktop(pos)?.let { (vx, vy) ->
+                                        tapMarker = pos
+                                        latestOnTap(vx, vy, "right")
+                                    }
                                 }
                             },
                         )
@@ -363,23 +487,33 @@ private fun RemoteDesktopCanvas(
                         modifier = Modifier.fillMaxSize(),
                     )
 
-                    // Remote cursor indicator
-                    if (state.cursorX >= 0 && state.cursorY >= 0 &&
-                        state.screenWidth > 0 && state.screenHeight > 0
-                    ) {
-                        Canvas(modifier = Modifier.fillMaxSize()) {
-                            val mx = ox + (state.cursorX.toFloat() / state.screenWidth.toFloat()) * rw
-                            val my = oy + (state.cursorY.toFloat() / state.screenHeight.toFloat()) * rh
-                            drawCircle(
-                                color = Color.Black.copy(alpha = 0.65f),
-                                radius = 6.dp.toPx() / zoom.coerceAtLeast(1f),
-                                center = Offset(mx, my),
-                            )
-                            drawCircle(
-                                color = accentColor,
-                                radius = 4.dp.toPx() / zoom.coerceAtLeast(1f),
-                                center = Offset(mx, my),
-                            )
+                    // Multi-monitor accurate remote cursor dot
+                    if (state.screenWidth > 0 && state.screenHeight > 0) {
+                        val relX = state.cursorX - state.monitorX
+                        val relY = state.cursorY - state.monitorY
+                        if (relX in 0..state.screenWidth && relY in 0..state.screenHeight) {
+                            Canvas(modifier = Modifier.fillMaxSize()) {
+                                val mx = ox + (relX.toFloat() / state.screenWidth.toFloat()) * rw
+                                val my = oy + (relY.toFloat() / state.screenHeight.toFloat()) * rh
+                                val haloR = if (state.inputMode == RemoteInputMode.CURSOR) 10.dp.toPx() else 6.dp.toPx()
+                                if (state.inputMode == RemoteInputMode.CURSOR || state.isDragLocked) {
+                                    drawCircle(
+                                        color = (if (state.isDragLocked) SignalAmber else accentColor).copy(alpha = 0.28f),
+                                        radius = haloR / zoom.coerceAtLeast(1f),
+                                        center = Offset(mx, my),
+                                    )
+                                }
+                                drawCircle(
+                                    color = Color.Black.copy(alpha = 0.7f),
+                                    radius = 5.5.dp.toPx() / zoom.coerceAtLeast(1f),
+                                    center = Offset(mx, my),
+                                )
+                                drawCircle(
+                                    color = if (state.isDragLocked) SignalAmber else accentColor,
+                                    radius = 3.8.dp.toPx() / zoom.coerceAtLeast(1f),
+                                    center = Offset(mx, my),
+                                )
+                            }
                         }
                     }
                 }
@@ -394,7 +528,7 @@ private fun RemoteDesktopCanvas(
                             style = Stroke(width = 2.dp.toPx()),
                         )
                         drawCircle(
-                            color = accentColor.copy(alpha = 0.25f),
+                            color = accentColor.copy(alpha = 0.22f),
                             radius = 18.dp.toPx(),
                             center = marker,
                         )
@@ -402,7 +536,7 @@ private fun RemoteDesktopCanvas(
                 }
             }
         } else {
-            // Connecting / offline / outdated-agent overlay
+            // Connecting / offline / outdated-agent state
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -415,46 +549,16 @@ private fun RemoteDesktopCanvas(
                 ) {
                     when {
                         state.isTlsMismatch -> {
-                            Icon(
-                                imageVector = Icons.Rounded.Warning,
-                                contentDescription = null,
-                                tint = SignalCoral,
-                                modifier = Modifier.size(40.dp),
-                            )
-                            Text(
-                                text = "TLS Fingerprint Mismatch",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = SignalCoral,
-                            )
-                            Text(
-                                text = state.errorMessage.orEmpty(),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center,
-                            )
+                            Icon(Icons.Rounded.Warning, contentDescription = null, tint = SignalCoral, modifier = Modifier.size(40.dp))
+                            Text("TLS Fingerprint Mismatch", style = MaterialTheme.typography.titleMedium, color = SignalCoral)
+                            Text(state.errorMessage.orEmpty(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
                         }
 
                         state.isAgentOutdated -> {
-                            Icon(
-                                imageVector = Icons.Rounded.DesktopWindows,
-                                contentDescription = null,
-                                tint = SignalAmber,
-                                modifier = Modifier.size(40.dp),
-                            )
-                            Text(
-                                text = "Update PC Agent",
-                                style = MaterialTheme.typography.titleMedium,
-                            )
-                            Text(
-                                text = state.errorMessage.orEmpty(),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center,
-                            )
-                            Button(
-                                onClick = onReconnect,
-                                modifier = Modifier.height(48.dp).testTag("screen_retry_button"),
-                            ) {
+                            Icon(Icons.Rounded.DesktopWindows, contentDescription = null, tint = SignalAmber, modifier = Modifier.size(40.dp))
+                            Text("Update PC Agent", style = MaterialTheme.typography.titleMedium)
+                            Text(state.errorMessage.orEmpty(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+                            Button(onClick = onReconnect, modifier = Modifier.height(48.dp).testTag("screen_retry_button")) {
                                 Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text("Check Again")
@@ -462,36 +566,17 @@ private fun RemoteDesktopCanvas(
                         }
 
                         state.errorMessage != null -> {
-                            Icon(
-                                imageVector = Icons.Rounded.DesktopWindows,
-                                contentDescription = null,
-                                tint = SignalCoral,
-                                modifier = Modifier.size(40.dp),
-                            )
-                            Text(
-                                text = "Unable to view $hostName",
-                                style = MaterialTheme.typography.titleMedium,
-                            )
-                            Text(
-                                text = state.errorMessage,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center,
-                            )
+                            Icon(Icons.Rounded.DesktopWindows, contentDescription = null, tint = SignalCoral, modifier = Modifier.size(40.dp))
+                            Text("Unable to view $hostName", style = MaterialTheme.typography.titleMedium)
+                            Text(state.errorMessage, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Button(
-                                    onClick = onReconnect,
-                                    modifier = Modifier.height(48.dp).testTag("screen_reconnect_button"),
-                                ) {
+                                Button(onClick = onReconnect, modifier = Modifier.height(48.dp).testTag("screen_reconnect_button")) {
                                     Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text("Reconnect")
                                 }
                                 if (canWake) {
-                                    OutlinedButton(
-                                        onClick = onWake,
-                                        modifier = Modifier.height(48.dp).testTag("screen_wake_button"),
-                                    ) {
+                                    OutlinedButton(onClick = onWake, modifier = Modifier.height(48.dp).testTag("screen_wake_button")) {
                                         Icon(Icons.Rounded.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(18.dp))
                                         Spacer(modifier = Modifier.width(6.dp))
                                         Text("Wake PC")
@@ -502,111 +587,100 @@ private fun RemoteDesktopCanvas(
 
                         else -> {
                             CircularProgressIndicator(strokeWidth = 3.dp)
-                            Text(
-                                text = "Connecting to $hostName screen…",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Text(
-                                text = "Encrypted TLS · Port 8443",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                            )
+                            Text("Connecting to $hostName…", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("Adaptive TLS Stream · Port 8443", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f))
                         }
                     }
                 }
             }
         }
 
-        // Top-left live telemetry HUD
-        Row(
-            modifier = Modifier
-                .align(Alignment.TopStart)
-                .padding(10.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (bitmap != null) {
-                Surface(
-                    shape = CircleShape,
-                    color = Color.Black.copy(alpha = 0.65f),
-                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+        // Top-left Parsec-style Performance Telemetry HUD (tap to collapse/expand)
+        if (bitmap != null) {
+            Surface(
+                shape = CircleShape,
+                color = Color.Black.copy(alpha = 0.68f),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(10.dp)
+                    .clickable { onToggleStatsHud() }
+                    .testTag("screen_telemetry_hud"),
+            ) {
+                val statusColor = when {
+                    state.isPaused -> SignalAmber
+                    state.errorMessage != null -> SignalCoral
+                    state.lastLatencyMs > 180 -> SignalAmber
+                    else -> SignalEmerald
+                }
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    val statusColor = when {
-                        state.isPaused -> SignalAmber
-                        state.errorMessage != null -> SignalCoral
-                        else -> SignalEmerald
+                    Box(modifier = Modifier.size(7.dp).background(statusColor, CircleShape))
+                    val label = when {
+                        state.isPaused -> "PAUSED"
+                        state.errorMessage != null -> "RECONNECTING"
+                        state.showStatsHud ->
+                            "${state.fps.roundToInt()} FPS · ${state.lastLatencyMs}ms · ${state.bandwidthKbps} kbps · Q${state.activeJpegQuality}"
+                        else -> "${state.fps.roundToInt()} FPS"
                     }
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(7.dp)
-                                .background(statusColor, CircleShape),
-                        )
-                        val label = when {
-                            state.isPaused -> "PAUSED"
-                            state.errorMessage != null -> "RECONNECTING"
-                            else -> "${state.fps.roundToInt()} FPS · ${state.lastFrameKb}KB · ${state.lastLatencyMs}ms"
-                        }
-                        Text(
-                            text = label,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color.White,
-                            fontWeight = FontWeight.Medium,
-                        )
-                    }
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White,
+                        fontWeight = FontWeight.Medium,
+                    )
                 }
             }
         }
 
-        // Top-right viewer controls
+        // Top-right floating controls
         Row(
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .padding(8.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
+            if (isFullscreen) {
+                IconButton(
+                    onClick = onToggleKeyboard,
+                    colors = IconButtonDefaults.iconButtonColors(containerColor = Color.Black.copy(alpha = 0.6f), contentColor = Color.White),
+                    modifier = Modifier.testTag("screen_fs_keyboard_button"),
+                ) {
+                    Icon(Icons.Rounded.Keyboard, contentDescription = "Toggle keyboard")
+                }
+                IconButton(
+                    onClick = onOpenSettings,
+                    colors = IconButtonDefaults.iconButtonColors(containerColor = Color.Black.copy(alpha = 0.6f), contentColor = Color.White),
+                    modifier = Modifier.testTag("screen_fs_settings_button"),
+                ) {
+                    Icon(Icons.Rounded.Tune, contentDescription = "Session settings")
+                }
+            }
             if (zoom > 1.05f) {
                 IconButton(
-                    onClick = {
-                        zoom = 1f
-                        pan = Offset.Zero
-                    },
-                    colors = IconButtonDefaults.iconButtonColors(
-                        containerColor = Color.Black.copy(alpha = 0.6f),
-                        contentColor = Color.White,
-                    ),
+                    onClick = { zoom = 1f; pan = Offset.Zero },
+                    colors = IconButtonDefaults.iconButtonColors(containerColor = Color.Black.copy(alpha = 0.6f), contentColor = Color.White),
                     modifier = Modifier.testTag("screen_reset_zoom_button"),
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.CenterFocusStrong,
-                        contentDescription = "Reset zoom",
-                    )
+                    Icon(Icons.Rounded.CenterFocusStrong, contentDescription = "Reset zoom")
                 }
             }
             IconButton(
                 onClick = onTogglePause,
-                colors = IconButtonDefaults.iconButtonColors(
-                    containerColor = Color.Black.copy(alpha = 0.6f),
-                    contentColor = Color.White,
-                ),
+                colors = IconButtonDefaults.iconButtonColors(containerColor = Color.Black.copy(alpha = 0.6f), contentColor = Color.White),
                 modifier = Modifier.testTag("screen_pause_button"),
             ) {
                 Icon(
                     imageVector = if (state.isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
-                    contentDescription = if (state.isPaused) "Resume screen stream" else "Pause screen stream",
+                    contentDescription = if (state.isPaused) "Resume stream" else "Pause stream",
                 )
             }
             IconButton(
                 onClick = onToggleFullscreen,
-                colors = IconButtonDefaults.iconButtonColors(
-                    containerColor = Color.Black.copy(alpha = 0.6f),
-                    contentColor = Color.White,
-                ),
+                colors = IconButtonDefaults.iconButtonColors(containerColor = Color.Black.copy(alpha = 0.6f), contentColor = Color.White),
                 modifier = Modifier.testTag("screen_fullscreen_button"),
             ) {
                 Icon(
@@ -616,17 +690,22 @@ private fun RemoteDesktopCanvas(
             }
         }
 
-        // Subtle gesture hint at bottom when live and not errored
+        // Subtle contextual hint at bottom
         if (bitmap != null && state.errorMessage == null && !isFullscreen) {
             Surface(
                 shape = CircleShape,
-                color = Color.Black.copy(alpha = 0.55f),
+                color = Color.Black.copy(alpha = 0.56f),
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .padding(bottom = 10.dp),
             ) {
+                val hint = if (state.inputMode == RemoteInputMode.CURSOR) {
+                    "Drag = Move cursor · Tap = Click · Hold = Right-click"
+                } else {
+                    "Tap = Click · Hold = Right-click · Pinch = Zoom"
+                }
                 Text(
-                    text = "Tap = Click · Hold = Right-click · Pinch = Zoom",
+                    text = hint,
                     style = MaterialTheme.typography.labelSmall,
                     color = Color.White.copy(alpha = 0.85f),
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
@@ -634,7 +713,7 @@ private fun RemoteDesktopCanvas(
             }
         }
 
-        // Error banner while keeping last frame visible
+        // Inline reconnect banner keeping last frame visible
         if (bitmap != null && state.errorMessage != null) {
             Surface(
                 shape = RoundedCornerShape(12.dp),
@@ -648,12 +727,7 @@ private fun RemoteDesktopCanvas(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        text = state.errorMessage,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Color.White,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
+                    Text(state.errorMessage, style = MaterialTheme.typography.labelSmall, color = Color.White, modifier = Modifier.weight(1f, fill = false))
                     TextButton(onClick = onReconnect) {
                         Text("Retry", color = Color.White, fontWeight = FontWeight.Bold)
                     }

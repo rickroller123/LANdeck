@@ -50,8 +50,23 @@ data class CommandResult(
     val isTlsMismatch: Boolean = false,
 )
 
+data class RemoteMonitor(
+    val index: Int,
+    val name: String,
+    val x: Int,
+    val y: Int,
+    val width: Int,
+    val height: Int,
+    val primary: Boolean,
+)
+
 data class ScreenFrame(
-    val bitmap: Bitmap,
+    val bitmap: Bitmap?,
+    val unchanged: Boolean,
+    val etag: String,
+    val monitorIndex: Int,
+    val monitorX: Int,
+    val monitorY: Int,
     val screenWidth: Int,
     val screenHeight: Int,
     val cursorX: Int,
@@ -227,6 +242,91 @@ object RemotePcClient {
         }
     }
 
+    suspend fun fetchMonitors(
+        host: String,
+        port: Int,
+        pinnedFingerprintHex: String,
+        authToken: String,
+    ): Result<List<RemoteMonitor>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val client = buildPinnedClient(pinnedFingerprintHex)
+            val request = Request.Builder()
+                .url("https://${host.trim()}:$port/api/v1/monitors")
+                .header("Authorization", "Bearer $authToken")
+                .get()
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw ScreenHttpException(response.code, "HTTP ${response.code}: ${response.message}")
+                }
+                val text = response.body?.string().orEmpty()
+                val arr = JSONObject(text).optJSONArray("monitors") ?: return@use emptyList()
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        add(
+                            RemoteMonitor(
+                                index = obj.optInt("index", i),
+                                name = obj.optString("name", "Display ${i + 1}"),
+                                x = obj.optInt("x", 0),
+                                y = obj.optInt("y", 0),
+                                width = obj.optInt("width", 1920),
+                                height = obj.optInt("height", 1080),
+                                primary = obj.optBoolean("primary", i == 0),
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun getRemoteClipboard(
+        host: String,
+        port: Int,
+        pinnedFingerprintHex: String,
+        authToken: String,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val client = buildPinnedClient(pinnedFingerprintHex)
+            val request = Request.Builder()
+                .url("https://${host.trim()}:$port/api/v1/clipboard")
+                .header("Authorization", "Bearer $authToken")
+                .get()
+                .build()
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw ScreenHttpException(response.code, "HTTP ${response.code}: ${response.message}")
+                }
+                JSONObject(response.body?.string().orEmpty()).optString("text", "")
+            }
+        }
+    }
+
+    suspend fun setRemoteClipboard(
+        host: String,
+        port: Int,
+        pinnedFingerprintHex: String,
+        authToken: String,
+        text: String,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val client = buildPinnedClient(pinnedFingerprintHex)
+            val body = JSONObject().put("text", text).toString().toRequestBody(JSON_MEDIA_TYPE)
+            val request = Request.Builder()
+                .url("https://${host.trim()}:$port/api/v1/clipboard")
+                .header("Authorization", "Bearer $authToken")
+                .post(body)
+                .build()
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw ScreenHttpException(response.code, "HTTP ${response.code}: ${response.message}")
+                }
+            }
+        }
+    }
+
     suspend fun fetchScreenFrame(
         host: String,
         port: Int,
@@ -234,20 +334,50 @@ object RemotePcClient {
         authToken: String,
         quality: Int = 58,
         scale: Float = 0.75f,
+        monitorIndex: Int = -1,
+        prevETag: String = "",
     ): Result<ScreenFrame> = withContext(Dispatchers.IO) {
         runCatching {
             val start = System.currentTimeMillis()
             val client = buildPinnedClient(pinnedFingerprintHex)
-            val safeQ = quality.coerceIn(25, 90)
+            val safeQ = quality.coerceIn(25, 92)
             val safeScale = String.format(Locale.US, "%.2f", scale.coerceIn(0.4f, 1.0f))
-            val request = Request.Builder()
-                .url("https://${host.trim()}:$port/api/v1/screen?q=$safeQ&scale=$safeScale")
+            val monitorParam = if (monitorIndex >= 0) "&monitor=$monitorIndex" else ""
+            val reqBuilder = Request.Builder()
+                .url("https://${host.trim()}:$port/api/v1/screen?q=$safeQ&scale=$safeScale$monitorParam")
                 .header("Authorization", "Bearer $authToken")
-                .get()
-                .build()
+            if (prevETag.isNotBlank()) {
+                reqBuilder.header("If-None-Match", prevETag)
+            }
 
-            client.newCall(request).execute().use { response ->
+            client.newCall(reqBuilder.get().build()).execute().use { response ->
                 val latency = (System.currentTimeMillis() - start).toInt()
+                val etag = response.header("ETag").orEmpty()
+                val monIdx = response.header("X-Monitor-Index")?.toIntOrNull() ?: 0
+                val monX = response.header("X-Monitor-X")?.toIntOrNull() ?: 0
+                val monY = response.header("X-Monitor-Y")?.toIntOrNull() ?: 0
+                val sw = response.header("X-Screen-Width")?.toIntOrNull() ?: 0
+                val sh = response.header("X-Screen-Height")?.toIntOrNull() ?: 0
+                val cx = response.header("X-Cursor-X")?.toIntOrNull() ?: -1
+                val cy = response.header("X-Cursor-Y")?.toIntOrNull() ?: -1
+
+                if (response.code == 304) {
+                    return@use ScreenFrame(
+                        bitmap = null,
+                        unchanged = true,
+                        etag = etag.ifBlank { prevETag },
+                        monitorIndex = monIdx,
+                        monitorX = monX,
+                        monitorY = monY,
+                        screenWidth = sw,
+                        screenHeight = sh,
+                        cursorX = cx,
+                        cursorY = cy,
+                        bytesSize = 0,
+                        latencyMs = latency,
+                    )
+                }
+
                 if (!response.isSuccessful) {
                     val bodyText = response.body?.string().orEmpty()
                     val detail = runCatching {
@@ -262,14 +392,15 @@ object RemotePcClient {
                     ?: throw IOException("Empty screen frame body.")
                 val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                     ?: throw IOException("Failed to decode JPEG frame.")
-                val sw = response.header("X-Screen-Width")?.toIntOrNull() ?: bitmap.width
-                val sh = response.header("X-Screen-Height")?.toIntOrNull() ?: bitmap.height
-                val cx = response.header("X-Cursor-X")?.toIntOrNull() ?: -1
-                val cy = response.header("X-Cursor-Y")?.toIntOrNull() ?: -1
                 ScreenFrame(
                     bitmap = bitmap,
-                    screenWidth = sw,
-                    screenHeight = sh,
+                    unchanged = false,
+                    etag = etag,
+                    monitorIndex = monIdx,
+                    monitorX = monX,
+                    monitorY = monY,
+                    screenWidth = if (sw > 0) sw else bitmap.width,
+                    screenHeight = if (sh > 0) sh else bitmap.height,
                     cursorX = cx,
                     cursorY = cy,
                     bytesSize = bytes.size,

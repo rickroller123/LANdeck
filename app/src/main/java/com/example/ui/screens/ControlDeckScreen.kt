@@ -98,6 +98,7 @@ import com.example.data.ConnectionStateLabel
 import com.example.data.MacroActionEntity
 import com.example.data.PcHostEntity
 import com.example.ui.ActiveSessionState
+import com.example.ui.RemoteInputMode
 import com.example.ui.ScreenQuality
 import com.example.ui.ScreenStreamState
 import com.example.ui.components.ConnectionStatusPill
@@ -143,6 +144,12 @@ fun ControlDeckScreen(
     onStopScreenStream: () -> Unit,
     onToggleScreenPause: () -> Unit,
     onScreenQualityChange: (ScreenQuality) -> Unit,
+    onInputModeChange: (RemoteInputMode) -> Unit,
+    onToggleDragLock: () -> Unit,
+    onSelectMonitor: (Int) -> Unit,
+    onToggleStatsHud: () -> Unit,
+    onPullClipboard: ((String) -> Unit) -> Unit,
+    onPushClipboard: (String) -> Unit,
     onReconnectScreen: () -> Unit,
 ) {
     val activeHost = hosts.firstOrNull { it.id == session.hostId } ?: hosts.firstOrNull()
@@ -356,6 +363,15 @@ fun ControlDeckScreen(
                             tick()
                             onMouseAbs(x, y, click)
                         },
+                        onMouseMoveRelative = onMouseMove,
+                        onMouseClick = { btn ->
+                            tick()
+                            onMouseClick(btn)
+                        },
+                        onToggleDragLock = {
+                            tick()
+                            onToggleDragLock()
+                        },
                         onSendText = { txt ->
                             tick()
                             onSendText(txt)
@@ -363,6 +379,10 @@ fun ControlDeckScreen(
                         onSendKeyCombo = { keys ->
                             tick()
                             onSendKeyCombo(keys)
+                        },
+                        onPowerAction = { action ->
+                            tick()
+                            onPowerAction(action)
                         },
                         onTogglePause = {
                             tick()
@@ -372,6 +392,17 @@ fun ControlDeckScreen(
                             tick()
                             onScreenQualityChange(quality)
                         },
+                        onInputModeChange = { nextMode ->
+                            tick()
+                            onInputModeChange(nextMode)
+                        },
+                        onSelectMonitor = { idx ->
+                            tick()
+                            onSelectMonitor(idx)
+                        },
+                        onToggleStatsHud = onToggleStatsHud,
+                        onPullClipboard = onPullClipboard,
+                        onPushClipboard = onPushClipboard,
                         onReconnect = {
                             tick()
                             onReconnectScreen()

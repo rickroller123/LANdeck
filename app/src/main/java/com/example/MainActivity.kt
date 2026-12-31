@@ -241,6 +241,12 @@ private fun LanDeckApp(vm: LanDeckViewModel) {
                         onStopScreenStream = vm::stopScreenStream,
                         onToggleScreenPause = vm::toggleScreenPause,
                         onScreenQualityChange = vm::setScreenQuality,
+                        onInputModeChange = vm::setRemoteInputMode,
+                        onToggleDragLock = vm::toggleDragLock,
+                        onSelectMonitor = vm::selectMonitor,
+                        onToggleStatsHud = vm::toggleStatsHud,
+                        onPullClipboard = vm::pullClipboardFromPc,
+                        onPushClipboard = vm::pushClipboardToPc,
                         onReconnectScreen = vm::reconnectScreenStream,
                     )
 

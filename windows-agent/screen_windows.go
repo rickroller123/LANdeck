@@ -7,37 +7,86 @@ import (
 	"fmt"
 	"image"
 	"image/jpeg"
+	"strconv"
 	"sync"
 	"syscall"
 	"unsafe"
 )
 
 var (
-	gdi32                        = syscall.NewLazyDLL("gdi32.dll")
-	procSetProcessDPIAware       = user32.NewProc("SetProcessDPIAware")
-	procGetSystemMetrics         = user32.NewProc("GetSystemMetrics")
-	procGetDC                    = user32.NewProc("GetDC")
-	procReleaseDC                = user32.NewProc("ReleaseDC")
-	procCreateCompatibleDC       = gdi32.NewProc("CreateCompatibleDC")
-	procCreateCompatibleBitmap   = gdi32.NewProc("CreateCompatibleBitmap")
-	procSelectObject             = gdi32.NewProc("SelectObject")
-	procBitBlt                   = gdi32.NewProc("BitBlt")
-	procGetDIBits                = gdi32.NewProc("GetDIBits")
-	procDeleteObject             = gdi32.NewProc("DeleteObject")
-	procDeleteDC                 = gdi32.NewProc("DeleteDC")
+	gdi32                      = syscall.NewLazyDLL("gdi32.dll")
+	procSetProcessDPIAware     = user32.NewProc("SetProcessDPIAware")
+	procGetSystemMetrics       = user32.NewProc("GetSystemMetrics")
+	procEnumDisplayMonitors    = user32.NewProc("EnumDisplayMonitors")
+	procGetMonitorInfoW        = user32.NewProc("GetMonitorInfoW")
+	procGetDC                  = user32.NewProc("GetDC")
+	procReleaseDC              = user32.NewProc("ReleaseDC")
+	procCreateCompatibleDC     = gdi32.NewProc("CreateCompatibleDC")
+	procCreateCompatibleBitmap = gdi32.NewProc("CreateCompatibleBitmap")
+	procSelectObject           = gdi32.NewProc("SelectObject")
+	procBitBlt                 = gdi32.NewProc("BitBlt")
+	procGetDIBits              = gdi32.NewProc("GetDIBits")
+	procDeleteObject           = gdi32.NewProc("DeleteObject")
+	procDeleteDC               = gdi32.NewProc("DeleteDC")
 
 	dpiOnce       sync.Once
 	screenCapture sync.Mutex
+	monitorsMu    sync.Mutex
+	monitorsTemp  []MonitorInfo
+	monitorCbOnce sync.Once
+	monitorCbPtr  uintptr
 )
 
 const (
-	smCxScreen         = 0
-	smCyScreen         = 1
-	dibRGBColors       = 0
-	biRGB              = 0
-	srccopy            = 0x00CC0020
-	srccopyCaptureBlt  = 0x00CC0020 | 0x40000000
+	smCxScreen        = 0
+	smCyScreen        = 1
+	smXVirtualScreen  = 76
+	smYVirtualScreen  = 77
+	smCxVirtualScreen = 78
+	smCyVirtualScreen = 79
+	dibRGBColors      = 0
+	biRGB             = 0
+	srccopy           = 0x00CC0020
+	srccopyCaptureBlt = 0x00CC0020 | 0x40000000
+	monitorInfoPrimary = 1
 )
+
+type winRect struct {
+	Left   int32
+	Top    int32
+	Right  int32
+	Bottom int32
+}
+
+type monitorInfoStruct struct {
+	cbSize    uint32
+	rcMonitor winRect
+	rcWork    winRect
+	dwFlags   uint32
+}
+
+type MonitorInfo struct {
+	Index   int    `json:"index"`
+	Name    string `json:"name"`
+	X       int    `json:"x"`
+	Y       int    `json:"y"`
+	Width   int    `json:"width"`
+	Height  int    `json:"height"`
+	Primary bool   `json:"primary"`
+}
+
+type CaptureResult struct {
+	JPEG         []byte
+	Unchanged    bool
+	ETag         string
+	MonitorIndex int
+	MonitorX     int
+	MonitorY     int
+	Width        int
+	Height       int
+	CursorX      int
+	CursorY      int
+}
 
 type bitmapInfoHeader struct {
 	biSize          uint32
@@ -64,14 +113,112 @@ func ensureDPIAware() {
 	})
 }
 
-func getPrimaryScreenSize() (int, int) {
-	ensureDPIAware()
-	w, _, _ := procGetSystemMetrics.Call(smCxScreen)
-	h, _, _ := procGetSystemMetrics.Call(smCyScreen)
-	return int(w), int(h)
+func enumMonitorsCallback(hMonitor uintptr, hdcMonitor uintptr, lprcMonitor uintptr, dwData uintptr) uintptr {
+	var info monitorInfoStruct
+	info.cbSize = uint32(unsafe.Sizeof(info))
+	ret, _, _ := procGetMonitorInfoW.Call(hMonitor, uintptr(unsafe.Pointer(&info)))
+	if ret != 0 {
+		w := int(info.rcMonitor.Right - info.rcMonitor.Left)
+		h := int(info.rcMonitor.Bottom - info.rcMonitor.Top)
+		if w > 0 && h > 0 {
+			idx := len(monitorsTemp)
+			isPrimary := (info.dwFlags & monitorInfoPrimary) != 0
+			label := fmt.Sprintf("Display %d", idx+1)
+			if isPrimary {
+				label += " (Primary)"
+			}
+			monitorsTemp = append(monitorsTemp, MonitorInfo{
+				Index:   idx,
+				Name:    label,
+				X:       int(info.rcMonitor.Left),
+				Y:       int(info.rcMonitor.Top),
+				Width:   w,
+				Height:  h,
+				Primary: isPrimary,
+			})
+		}
+	}
+	return 1 // continue enumeration
 }
 
-func captureScreenJPEG(quality int, scale float64) (jpegBytes []byte, screenW, screenH, cursorX, cursorY int, err error) {
+func listMonitors() []MonitorInfo {
+	ensureDPIAware()
+	monitorsMu.Lock()
+	defer monitorsMu.Unlock()
+
+	monitorCbOnce.Do(func() {
+		monitorCbPtr = syscall.NewCallback(enumMonitorsCallback)
+	})
+
+	monitorsTemp = nil
+	procEnumDisplayMonitors.Call(0, 0, monitorCbPtr, 0)
+	if len(monitorsTemp) == 0 {
+		w, _, _ := procGetSystemMetrics.Call(smCxScreen)
+		h, _, _ := procGetSystemMetrics.Call(smCyScreen)
+		if w > 0 && h > 0 {
+			return []MonitorInfo{{
+				Index:   0,
+				Name:    "Display 1 (Primary)",
+				X:       0,
+				Y:       0,
+				Width:   int(w),
+				Height:  int(h),
+				Primary: true,
+			}}
+		}
+		return nil
+	}
+	out := make([]MonitorInfo, len(monitorsTemp))
+	copy(out, monitorsTemp)
+	return out
+}
+
+func getVirtualScreenBounds() (x, y, w, h int) {
+	ensureDPIAware()
+	vx, _, _ := procGetSystemMetrics.Call(smXVirtualScreen)
+	vy, _, _ := procGetSystemMetrics.Call(smYVirtualScreen)
+	vw, _, _ := procGetSystemMetrics.Call(smCxVirtualScreen)
+	vh, _, _ := procGetSystemMetrics.Call(smCyVirtualScreen)
+	if vw <= 0 || vh <= 0 {
+		sw, _, _ := procGetSystemMetrics.Call(smCxScreen)
+		sh, _, _ := procGetSystemMetrics.Call(smCyScreen)
+		return 0, 0, int(sw), int(sh)
+	}
+	return int(int32(vx)), int(int32(vy)), int(vw), int(vh)
+}
+
+// Fast stride-sampled FNV-1a 64-bit hash to skip encoding/sending identical frames (HTTP 304).
+func sampledFrameHash(raw []byte, w, h, cursorX, cursorY, monIdx int) string {
+	var hash uint64 = 14695981039346656037
+	const prime uint64 = 1099511628211
+
+	step := len(raw) / 4096
+	if step < 4 {
+		step = 4
+	}
+	step -= step % 4
+	for i := 0; i < len(raw); i += step {
+		hash ^= uint64(raw[i])
+		hash *= prime
+		hash ^= uint64(raw[i+1])
+		hash *= prime
+		hash ^= uint64(raw[i+2])
+		hash *= prime
+	}
+	hash ^= uint64(uint32(w))
+	hash *= prime
+	hash ^= uint64(uint32(h))
+	hash *= prime
+	hash ^= uint64(uint32(cursorX))
+	hash *= prime
+	hash ^= uint64(uint32(cursorY))
+	hash *= prime
+	hash ^= uint64(uint32(monIdx))
+	hash *= prime
+	return strconv.FormatUint(hash, 16)
+}
+
+func captureScreenJPEG(quality int, scale float64, monitorIdx int, prevETag string) (*CaptureResult, error) {
 	screenCapture.Lock()
 	defer screenCapture.Unlock()
 
@@ -79,8 +226,8 @@ func captureScreenJPEG(quality int, scale float64) (jpegBytes []byte, screenW, s
 
 	if quality < 25 {
 		quality = 25
-	} else if quality > 90 {
-		quality = 90
+	} else if quality > 92 {
+		quality = 92
 	}
 	if scale < 0.4 {
 		scale = 0.4
@@ -88,31 +235,41 @@ func captureScreenJPEG(quality int, scale float64) (jpegBytes []byte, screenW, s
 		scale = 1.0
 	}
 
-	screenW, screenH = getPrimaryScreenSize()
-	if screenW <= 0 || screenH <= 0 {
-		return nil, 0, 0, 0, 0, fmt.Errorf("desktop unavailable (locked or headless session)")
+	monitors := listMonitors()
+	if len(monitors) == 0 {
+		return nil, fmt.Errorf("desktop unavailable (locked or headless session)")
 	}
+	if monitorIdx < 0 || monitorIdx >= len(monitors) {
+		monitorIdx = 0
+		for i, m := range monitors {
+			if m.Primary {
+				monitorIdx = i
+				break
+			}
+		}
+	}
+	mon := monitors[monitorIdx]
 
 	var pt winPoint
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
-	cursorX = int(pt.X)
-	cursorY = int(pt.Y)
+	cursorX := int(pt.X)
+	cursorY := int(pt.Y)
 
 	hdcScreen, _, _ := procGetDC.Call(0)
 	if hdcScreen == 0 {
-		return nil, screenW, screenH, cursorX, cursorY, fmt.Errorf("failed to acquire desktop DC")
+		return nil, fmt.Errorf("failed to acquire desktop DC")
 	}
 	defer procReleaseDC.Call(0, hdcScreen)
 
 	hdcMem, _, _ := procCreateCompatibleDC.Call(hdcScreen)
 	if hdcMem == 0 {
-		return nil, screenW, screenH, cursorX, cursorY, fmt.Errorf("failed to create memory DC")
+		return nil, fmt.Errorf("failed to create memory DC")
 	}
 	defer procDeleteDC.Call(hdcMem)
 
-	hBmp, _, _ := procCreateCompatibleBitmap.Call(hdcScreen, uintptr(screenW), uintptr(screenH))
+	hBmp, _, _ := procCreateCompatibleBitmap.Call(hdcScreen, uintptr(mon.Width), uintptr(mon.Height))
 	if hBmp == 0 {
-		return nil, screenW, screenH, cursorX, cursorY, fmt.Errorf("failed to create capture bitmap")
+		return nil, fmt.Errorf("failed to create capture bitmap")
 	}
 	defer procDeleteObject.Call(hBmp)
 
@@ -121,50 +278,67 @@ func captureScreenJPEG(quality int, scale float64) (jpegBytes []byte, screenW, s
 
 	ret, _, _ := procBitBlt.Call(
 		hdcMem,
-		0, 0, uintptr(screenW), uintptr(screenH),
+		0, 0, uintptr(mon.Width), uintptr(mon.Height),
 		hdcScreen,
-		0, 0,
+		uintptr(int32(mon.X)), uintptr(int32(mon.Y)),
 		srccopyCaptureBlt,
 	)
 	if ret == 0 {
-		// Retry without CAPTUREBLT in case layered capture is denied
 		ret, _, _ = procBitBlt.Call(
 			hdcMem,
-			0, 0, uintptr(screenW), uintptr(screenH),
+			0, 0, uintptr(mon.Width), uintptr(mon.Height),
 			hdcScreen,
-			0, 0,
+			uintptr(int32(mon.X)), uintptr(int32(mon.Y)),
 			srccopy,
 		)
 	}
 	if ret == 0 {
-		return nil, screenW, screenH, cursorX, cursorY, fmt.Errorf("screen capture blocked (lock screen or UAC prompt active)")
+		return nil, fmt.Errorf("screen capture blocked (lock screen or UAC prompt active)")
 	}
 
 	var bi bitmapInfo
 	bi.bmiHeader.biSize = uint32(unsafe.Sizeof(bi.bmiHeader))
-	bi.bmiHeader.biWidth = int32(screenW)
-	bi.bmiHeader.biHeight = -int32(screenH) // top-down DIB
+	bi.bmiHeader.biWidth = int32(mon.Width)
+	bi.bmiHeader.biHeight = -int32(mon.Height) // top-down DIB
 	bi.bmiHeader.biPlanes = 1
 	bi.bmiHeader.biBitCount = 32
 	bi.bmiHeader.biCompression = biRGB
 
-	bufLen := screenW * screenH * 4
+	bufLen := mon.Width * mon.Height * 4
 	rawBGRA := make([]byte, bufLen)
 	lines, _, _ := procGetDIBits.Call(
 		hdcMem,
 		hBmp,
 		0,
-		uintptr(screenH),
+		uintptr(mon.Height),
 		uintptr(unsafe.Pointer(&rawBGRA[0])),
 		uintptr(unsafe.Pointer(&bi)),
 		dibRGBColors,
 	)
 	if lines == 0 {
-		return nil, screenW, screenH, cursorX, cursorY, fmt.Errorf("GetDIBits returned no scanlines")
+		return nil, fmt.Errorf("GetDIBits returned no scanlines")
 	}
 
-	dstW := int(float64(screenW) * scale)
-	dstH := int(float64(screenH) * scale)
+	// Include quality & scale inside tag so quality upgrades always push a fresh frame
+	etag := sampledFrameHash(rawBGRA, mon.Width, mon.Height, cursorX, cursorY, monitorIdx) +
+		"-" + strconv.Itoa(quality) + "-" + strconv.Itoa(int(scale*100))
+
+	if prevETag != "" && prevETag == etag {
+		return &CaptureResult{
+			Unchanged:    true,
+			ETag:         etag,
+			MonitorIndex: mon.Index,
+			MonitorX:     mon.X,
+			MonitorY:     mon.Y,
+			Width:        mon.Width,
+			Height:       mon.Height,
+			CursorX:      cursorX,
+			CursorY:      cursorY,
+		}, nil
+	}
+
+	dstW := int(float64(mon.Width) * scale)
+	dstH := int(float64(mon.Height) * scale)
 	if dstW < 1 {
 		dstW = 1
 	}
@@ -175,7 +349,7 @@ func captureScreenJPEG(quality int, scale float64) (jpegBytes []byte, screenW, s
 	img := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
 	dstPix := img.Pix
 
-	if dstW == screenW && dstH == screenH {
+	if dstW == mon.Width && dstH == mon.Height {
 		for i := 0; i < bufLen; i += 4 {
 			dstPix[i] = rawBGRA[i+2]   // R
 			dstPix[i+1] = rawBGRA[i+1] // G
@@ -183,13 +357,13 @@ func captureScreenJPEG(quality int, scale float64) (jpegBytes []byte, screenW, s
 			dstPix[i+3] = 255
 		}
 	} else {
-		rowStride := screenW * 4
+		rowStride := mon.Width * 4
 		for y := 0; y < dstH; y++ {
-			srcY := (y * screenH) / dstH
+			srcY := (y * mon.Height) / dstH
 			srcRowOffset := srcY * rowStride
 			dstRowOffset := y * img.Stride
 			for x := 0; x < dstW; x++ {
-				srcX := (x * screenW) / dstW
+				srcX := (x * mon.Width) / dstW
 				si := srcRowOffset + srcX*4
 				di := dstRowOffset + x*4
 				dstPix[di] = rawBGRA[si+2]   // R
@@ -203,30 +377,49 @@ func captureScreenJPEG(quality int, scale float64) (jpegBytes []byte, screenW, s
 	var out bytes.Buffer
 	out.Grow(dstW * dstH / 6)
 	if err := jpeg.Encode(&out, img, &jpeg.Options{Quality: quality}); err != nil {
-		return nil, screenW, screenH, cursorX, cursorY, err
+		return nil, err
 	}
-	return out.Bytes(), screenW, screenH, cursorX, cursorY, nil
+	return &CaptureResult{
+		JPEG:         out.Bytes(),
+		Unchanged:    false,
+		ETag:         etag,
+		MonitorIndex: mon.Index,
+		MonitorX:     mon.X,
+		MonitorY:     mon.Y,
+		Width:        mon.Width,
+		Height:       mon.Height,
+		CursorX:      cursorX,
+		CursorY:      cursorY,
+	}, nil
 }
 
 func moveAndClickAbsolute(x, y int, click string) {
-	screenW, screenH := getPrimaryScreenSize()
-	if screenW <= 0 || screenH <= 0 {
+	vx, vy, vw, vh := getVirtualScreenBounds()
+	if vw <= 0 || vh <= 0 {
 		return
 	}
-	if x < 0 {
-		x = 0
-	} else if x >= screenW {
-		x = screenW - 1
+	if x < vx {
+		x = vx
+	} else if x >= vx+vw {
+		x = vx + vw - 1
 	}
-	if y < 0 {
-		y = 0
-	} else if y >= screenH {
-		y = screenH - 1
+	if y < vy {
+		y = vy
+	} else if y >= vy+vh {
+		y = vy + vh - 1
 	}
-	procSetCursorPos.Call(uintptr(x), uintptr(y))
+	procSetCursorPos.Call(uintptr(int32(x)), uintptr(int32(y)))
 	switch click {
 	case "", "move", "none":
 		return
+	case "down":
+		mouseButtonEvent("left", true)
+	case "up":
+		mouseButtonEvent("left", false)
+	case "rdown":
+		mouseButtonEvent("right", true)
+	case "rup":
+		mouseButtonEvent("right", false)
 	default:
 		clickMouse(click)
 	}

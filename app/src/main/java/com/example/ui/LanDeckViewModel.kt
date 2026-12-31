@@ -21,6 +21,7 @@ import com.example.network.LanDiscoveryManager
 import com.example.network.LocalNetStatus
 import com.example.network.LocalNetworkInfo
 import com.example.network.PcLiveStatus
+import com.example.network.RemoteMonitor
 import com.example.network.RemotePcClient
 import com.example.network.ScreenHttpException
 import com.example.network.TlsFingerprintMismatchException
@@ -96,27 +97,46 @@ data class NetGuideMessage(
     val queries: List<String>,
 )
 
-enum class ScreenQuality(val label: String, val jpegQuality: Int, val scale: Float) {
-    FAST("Fast", 42, 0.55f),
-    BALANCED("Balanced", 58, 0.75f),
-    CRISP("Crisp", 78, 1.0f),
+enum class ScreenQuality(val label: String, val jpegQuality: Int, val scale: Float, val isAuto: Boolean = false) {
+    AUTO("Auto", 60, 0.75f, isAuto = true),
+    FAST("Fast", 40, 0.55f),
+    BALANCED("Balanced", 60, 0.75f),
+    CRISP("Crisp", 78, 0.90f),
+    NATIVE("Native", 86, 1.0f),
+}
+
+enum class RemoteInputMode(val label: String) {
+    TOUCH("Touch"),
+    CURSOR("Cursor"),
 }
 
 data class ScreenStreamState(
     val bitmap: Bitmap? = null,
+    val monitors: List<RemoteMonitor> = emptyList(),
+    val selectedMonitorIndex: Int = -1,
+    val monitorX: Int = 0,
+    val monitorY: Int = 0,
     val screenWidth: Int = 0,
     val screenHeight: Int = 0,
     val cursorX: Int = -1,
     val cursorY: Int = -1,
     val fps: Float = 0f,
+    val bandwidthKbps: Int = 0,
     val lastFrameKb: Int = 0,
     val lastLatencyMs: Int = 0,
+    val skippedFrames: Int = 0,
+    val activeJpegQuality: Int = 60,
+    val activeScale: Float = 0.75f,
     val isStreaming: Boolean = false,
     val isPaused: Boolean = false,
-    val quality: ScreenQuality = ScreenQuality.BALANCED,
+    val quality: ScreenQuality = ScreenQuality.AUTO,
+    val inputMode: RemoteInputMode = RemoteInputMode.TOUCH,
+    val isDragLocked: Boolean = false,
+    val showStatsHud: Boolean = true,
     val errorMessage: String? = null,
     val isAgentOutdated: Boolean = false,
     val isTlsMismatch: Boolean = false,
+    val lastClipboardNotice: String? = null,
 )
 
 class LanDeckViewModel(application: Application) : AndroidViewModel(application) {
@@ -756,7 +776,83 @@ class LanDeckViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    // --- Live Remote Desktop Streaming ---
+    fun sendMouseButton(button: String, down: Boolean) {
+        dispatchToActiveHost(
+            "/api/v1/mouse/button",
+            JSONObject().put("button", button).put("down", down),
+        )
+    }
+
+    fun toggleDragLock() {
+        val next = !_screenState.value.isDragLocked
+        _screenState.update { it.copy(isDragLocked = next) }
+        sendMouseButton("left", next)
+        _snackbarMessage.value = if (next) "Drag-hold active (left button held)" else "Released left button"
+    }
+
+    fun setRemoteInputMode(mode: RemoteInputMode) {
+        if (_screenState.value.isDragLocked && mode != _screenState.value.inputMode) {
+            sendMouseButton("left", false)
+        }
+        _screenState.update { it.copy(inputMode = mode, isDragLocked = false) }
+    }
+
+    fun selectMonitor(index: Int) {
+        _screenState.update { it.copy(selectedMonitorIndex = index, errorMessage = null) }
+    }
+
+    fun toggleStatsHud() {
+        _screenState.update { it.copy(showStatsHud = !it.showStatsHud) }
+    }
+
+    fun pullClipboardFromPc(onTextReceived: (String) -> Unit) {
+        val activeId = _session.value.hostId
+        val host = hosts.value.firstOrNull { it.id == activeId } ?: hosts.value.firstOrNull() ?: return
+        viewModelScope.launch {
+            val token = runCatching {
+                SecretVault.decrypt(host.encryptedTokenBase64, host.tokenIvBase64)
+            }.getOrDefault("")
+            if (token.isBlank()) return@launch
+            RemotePcClient.getRemoteClipboard(host.hostAddress, host.port, host.pinnedCertSha256, token).fold(
+                onSuccess = { text ->
+                    if (text.isEmpty()) {
+                        _snackbarMessage.value = "PC clipboard is empty"
+                    } else {
+                        onTextReceived(text)
+                        _snackbarMessage.value = "Copied ${text.length} chars from ${host.name}"
+                    }
+                },
+                onFailure = { err ->
+                    _snackbarMessage.value = "Clipboard pull failed: ${err.localizedMessage}"
+                },
+            )
+        }
+    }
+
+    fun pushClipboardToPc(text: String) {
+        if (text.isEmpty()) {
+            _snackbarMessage.value = "Phone clipboard is empty"
+            return
+        }
+        val activeId = _session.value.hostId
+        val host = hosts.value.firstOrNull { it.id == activeId } ?: hosts.value.firstOrNull() ?: return
+        viewModelScope.launch {
+            val token = runCatching {
+                SecretVault.decrypt(host.encryptedTokenBase64, host.tokenIvBase64)
+            }.getOrDefault("")
+            if (token.isBlank()) return@launch
+            RemotePcClient.setRemoteClipboard(host.hostAddress, host.port, host.pinnedCertSha256, token, text).fold(
+                onSuccess = {
+                    _snackbarMessage.value = "Sent ${text.length} chars to ${host.name} clipboard"
+                },
+                onFailure = { err ->
+                    _snackbarMessage.value = "Clipboard push failed: ${err.localizedMessage}"
+                },
+            )
+        }
+    }
+
+    // --- Live Remote Desktop Streaming (Parsec-style adaptive + HTTP 304 delta caching) ---
     fun startScreenStream() {
         val activeId = _session.value.hostId
         val host = hosts.value.firstOrNull { it.id == activeId } ?: hosts.value.firstOrNull()
@@ -799,27 +895,100 @@ class LanDeckViewModel(application: Application) : AndroidViewModel(application)
                 return@launch
             }
 
+            // Probe available displays once when stream starts
+            launch {
+                RemotePcClient.fetchMonitors(
+                    host.hostAddress,
+                    host.port,
+                    host.pinnedCertSha256,
+                    token,
+                ).onSuccess { list ->
+                    if (list.isNotEmpty()) {
+                        _screenState.update { current ->
+                            val selected = if (current.selectedMonitorIndex in list.indices) {
+                                current.selectedMonitorIndex
+                            } else {
+                                list.indexOfFirst { it.primary }.takeIf { it >= 0 } ?: 0
+                            }
+                            current.copy(monitors = list, selectedMonitorIndex = selected)
+                        }
+                    }
+                }
+            }
+
             var lastFrameTimeMs = 0L
+            var lastETag = ""
+            var lastMonIdx = -2
+            var autoQuality = 62
+            var autoScale = 0.75f
+            var bwWindowStartMs = System.currentTimeMillis()
+            var bwWindowBytes = 0L
+            var skippedCount = 0
+
             while (isActive) {
                 if (_screenState.value.isPaused) {
                     delay(120L)
                     continue
                 }
                 val currentHost = hosts.value.firstOrNull { it.id == _session.value.hostId } ?: host
-                val quality = _screenState.value.quality
+                val snap = _screenState.value
+                val monIdx = snap.selectedMonitorIndex
+                if (monIdx != lastMonIdx) {
+                    lastETag = ""
+                    lastMonIdx = monIdx
+                }
+
+                val targetQ = if (snap.quality.isAuto) autoQuality else snap.quality.jpegQuality
+                val targetS = if (snap.quality.isAuto) autoScale else snap.quality.scale
+
                 val result = RemotePcClient.fetchScreenFrame(
                     host = currentHost.hostAddress,
                     port = currentHost.port,
                     pinnedFingerprintHex = currentHost.pinnedCertSha256,
                     authToken = token,
-                    quality = quality.jpegQuality,
-                    scale = quality.scale,
+                    quality = targetQ,
+                    scale = targetS,
+                    monitorIndex = monIdx,
+                    prevETag = lastETag,
                 )
 
                 var continueLoop = true
                 result.fold(
                     onSuccess = { frame ->
                         val now = System.currentTimeMillis()
+                        lastETag = frame.etag
+
+                        // Parsec-style adaptive quality adjustment based on live round-trip latency
+                        if (snap.quality.isAuto) {
+                            when {
+                                frame.latencyMs < 48 -> {
+                                    autoQuality = (autoQuality + 4).coerceAtMost(78)
+                                    autoScale = (autoScale + 0.04f).coerceAtMost(0.90f)
+                                }
+                                frame.latencyMs in 48..115 -> {
+                                    autoQuality = 60
+                                    autoScale = 0.75f
+                                }
+                                frame.latencyMs in 116..220 -> {
+                                    autoQuality = (autoQuality - 6).coerceAtLeast(40)
+                                    autoScale = (autoScale - 0.06f).coerceAtLeast(0.55f)
+                                }
+                                else -> {
+                                    autoQuality = 32
+                                    autoScale = 0.45f
+                                }
+                            }
+                        }
+
+                        bwWindowBytes += frame.bytesSize
+                        val elapsedBw = (now - bwWindowStartMs).coerceAtLeast(1L)
+                        var currentKbps = _screenState.value.bandwidthKbps
+                        if (elapsedBw >= 1000L) {
+                            currentKbps = ((bwWindowBytes * 8L) / elapsedBw).toInt()
+                            bwWindowBytes = 0L
+                            bwWindowStartMs = now
+                        }
+
                         val instantFps = if (lastFrameTimeMs > 0L) {
                             1000f / (now - lastFrameTimeMs).coerceAtLeast(1L)
                         } else {
@@ -829,33 +998,64 @@ class LanDeckViewModel(application: Application) : AndroidViewModel(application)
                         val prevFps = _screenState.value.fps
                         val smoothedFps = if (prevFps <= 0f) instantFps else prevFps * 0.7f + instantFps * 0.3f
 
-                        _screenState.update {
-                            it.copy(
-                                bitmap = frame.bitmap,
-                                screenWidth = frame.screenWidth,
-                                screenHeight = frame.screenHeight,
-                                cursorX = frame.cursorX,
-                                cursorY = frame.cursorY,
-                                fps = smoothedFps,
-                                lastFrameKb = (frame.bytesSize / 1024).coerceAtLeast(1),
-                                lastLatencyMs = frame.latencyMs,
-                                isStreaming = true,
-                                errorMessage = null,
-                                isAgentOutdated = false,
-                                isTlsMismatch = false,
-                            )
+                        if (frame.unchanged) {
+                            skippedCount++
+                            _screenState.update {
+                                it.copy(
+                                    monitorX = frame.monitorX,
+                                    monitorY = frame.monitorY,
+                                    screenWidth = if (frame.screenWidth > 0) frame.screenWidth else it.screenWidth,
+                                    screenHeight = if (frame.screenHeight > 0) frame.screenHeight else it.screenHeight,
+                                    cursorX = frame.cursorX,
+                                    cursorY = frame.cursorY,
+                                    fps = smoothedFps,
+                                    bandwidthKbps = currentKbps,
+                                    lastLatencyMs = frame.latencyMs,
+                                    skippedFrames = skippedCount,
+                                    activeJpegQuality = targetQ,
+                                    activeScale = targetS,
+                                    isStreaming = true,
+                                    errorMessage = null,
+                                    isAgentOutdated = false,
+                                    isTlsMismatch = false,
+                                )
+                            }
+                            delay(55L) // Idle screen saves CPU/battery cleanly
+                        } else {
+                            _screenState.update {
+                                it.copy(
+                                    bitmap = frame.bitmap ?: it.bitmap,
+                                    monitorX = frame.monitorX,
+                                    monitorY = frame.monitorY,
+                                    screenWidth = frame.screenWidth,
+                                    screenHeight = frame.screenHeight,
+                                    cursorX = frame.cursorX,
+                                    cursorY = frame.cursorY,
+                                    fps = smoothedFps,
+                                    bandwidthKbps = currentKbps,
+                                    lastFrameKb = (frame.bytesSize / 1024).coerceAtLeast(1),
+                                    lastLatencyMs = frame.latencyMs,
+                                    skippedFrames = skippedCount,
+                                    activeJpegQuality = targetQ,
+                                    activeScale = targetS,
+                                    isStreaming = true,
+                                    errorMessage = null,
+                                    isAgentOutdated = false,
+                                    isTlsMismatch = false,
+                                )
+                            }
+                            _session.update {
+                                it.copy(
+                                    hostId = currentHost.id,
+                                    connectionState = ConnectionStateLabel.ONLINE_VERIFIED,
+                                    lastLatencyMs = frame.latencyMs,
+                                    lastFeedback = "Live · ${frame.screenWidth}×${frame.screenHeight} · ${frame.latencyMs}ms",
+                                    lastFeedbackIsError = false,
+                                    tlsMismatchDetail = null,
+                                )
+                            }
+                            delay(16L)
                         }
-                        _session.update {
-                            it.copy(
-                                hostId = currentHost.id,
-                                connectionState = ConnectionStateLabel.ONLINE_VERIFIED,
-                                lastLatencyMs = frame.latencyMs,
-                                lastFeedback = "Live screen · ${frame.screenWidth}×${frame.screenHeight} · ${frame.latencyMs}ms",
-                                lastFeedbackIsError = false,
-                                tlsMismatchDetail = null,
-                            )
-                        }
-                        delay(16L)
                     },
                     onFailure = { err ->
                         if (err is CancellationException) throw err

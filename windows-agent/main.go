@@ -475,6 +475,14 @@ func (c *AgentConfig) buildMux() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
 
+	mux.HandleFunc("/api/v1/monitors", func(w http.ResponseWriter, r *http.Request) {
+		if !c.isAuthorized(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"monitors": listMonitors()})
+	})
+
 	mux.HandleFunc("/api/v1/screen", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
@@ -484,7 +492,7 @@ func (c *AgentConfig) buildMux() http.Handler {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
 		}
-		quality := 55
+		quality := 58
 		if qRaw := r.URL.Query().Get("q"); qRaw != "" {
 			if qParsed, err := strconv.Atoi(qRaw); err == nil {
 				quality = qParsed
@@ -496,19 +504,57 @@ func (c *AgentConfig) buildMux() http.Handler {
 				scale = sParsed
 			}
 		}
-		jpegBytes, sw, sh, cx, cy, err := captureScreenJPEG(quality, scale)
+		monitorIdx := -1
+		if mRaw := r.URL.Query().Get("monitor"); mRaw != "" {
+			if mParsed, err := strconv.Atoi(mRaw); err == nil {
+				monitorIdx = mParsed
+			}
+		}
+		prevETag := strings.TrimSpace(r.Header.Get("If-None-Match"))
+
+		res, err := captureScreenJPEG(quality, scale, monitorIdx, prevETag)
 		if err != nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
 			return
 		}
-		w.Header().Set("Content-Type", "image/jpeg")
 		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("X-Screen-Width", strconv.Itoa(sw))
-		w.Header().Set("X-Screen-Height", strconv.Itoa(sh))
-		w.Header().Set("X-Cursor-X", strconv.Itoa(cx))
-		w.Header().Set("X-Cursor-Y", strconv.Itoa(cy))
+		w.Header().Set("ETag", res.ETag)
+		w.Header().Set("X-Monitor-Index", strconv.Itoa(res.MonitorIndex))
+		w.Header().Set("X-Monitor-X", strconv.Itoa(res.MonitorX))
+		w.Header().Set("X-Monitor-Y", strconv.Itoa(res.MonitorY))
+		w.Header().Set("X-Screen-Width", strconv.Itoa(res.Width))
+		w.Header().Set("X-Screen-Height", strconv.Itoa(res.Height))
+		w.Header().Set("X-Cursor-X", strconv.Itoa(res.CursorX))
+		w.Header().Set("X-Cursor-Y", strconv.Itoa(res.CursorY))
+
+		if res.Unchanged {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("Content-Type", "image/jpeg")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(jpegBytes)
+		_, _ = w.Write(res.JPEG)
+	})
+
+	mux.HandleFunc("/api/v1/mouse/button", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
+			return
+		}
+		if !c.isAuthorized(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		var req struct {
+			Button string `json:"button"`
+			Down   bool   `json:"down"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
+			return
+		}
+		mouseButtonEvent(req.Button, req.Down)
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
 
 	mux.HandleFunc("/api/v1/mouse/abs", func(w http.ResponseWriter, r *http.Request) {
@@ -531,6 +577,37 @@ func (c *AgentConfig) buildMux() http.Handler {
 		}
 		moveAndClickAbsolute(req.X, req.Y, strings.ToLower(strings.TrimSpace(req.Click)))
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
+
+	mux.HandleFunc("/api/v1/clipboard", func(w http.ResponseWriter, r *http.Request) {
+		if !c.isAuthorized(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			text, err := getClipboardText()
+			if err != nil {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]string{"text": text})
+		case http.MethodPost:
+			var req struct {
+				Text string `json:"text"`
+			}
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 262144)).Decode(&req); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
+				return
+			}
+			if err := setClipboardText(req.Text); err != nil {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
+		}
 	})
 
 	mux.HandleFunc("/api/v1/power", func(w http.ResponseWriter, r *http.Request) {
